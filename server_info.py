@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import glob
 import json
 import os
 import platform
@@ -13,16 +14,19 @@ import tempfile
 import time
 from datetime import datetime, timedelta
 
-def run(cmd, timeout=15):
+def run_rc(cmd, timeout=15):
     if isinstance(cmd, str):
         cmd = cmd.split()
     if not shutil.which(cmd[0]):
-        return ''
+        return (127, '', '')
     try:
-        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, env=dict(os.environ, LC_ALL='C', LANG='C'))
-        return out.stdout.decode('utf-8', 'replace')
-    except Exception:
-        return ''
+        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=dict(os.environ, LC_ALL='C', LANG='C'))
+        return (out.returncode, out.stdout.decode('utf-8', 'replace'), out.stderr.decode('utf-8', 'replace'))
+    except Exception as e:
+        return (1, '', str(e))
+
+def run(cmd, timeout=15):
+    return run_rc(cmd, timeout)[1]
 
 def read_file(path, default=''):
     try:
@@ -428,8 +432,162 @@ def bench_disk(path=None, size_mb=256):
             pass
     return res
 
+def service_state(names):
+    for n in names:
+        rc, out, _ = run_rc(['systemctl', 'show', '-p', 'LoadState,ActiveState,UnitFileState', n])
+        if rc != 0 or not out:
+            continue
+        props = dict((l.split('=', 1) for l in out.splitlines() if '=' in l))
+        if props.get('LoadState') in ('not-found', '', None):
+            continue
+        return {'servico': n, 'ativo': props.get('ActiveState', ''), 'inicia_no_boot': props.get('UnitFileState', '')}
+    return {}
+
+def get_network():
+    net = {'interfaces': [], 'gateway': '', 'dns': [], 'ip_principal': ''}
+    data = []
+    out = run(['ip', '-j', 'addr'])
+    if out:
+        try:
+            data = json.loads(out)
+        except ValueError:
+            data = []
+    for itf in data:
+        name = itf.get('ifname', '')
+        if name == 'lo' or name.startswith('veth'):
+            continue
+        addrs = itf.get('addr_info', []) or []
+        ipv4 = ['%s/%s' % (a.get('local'), a.get('prefixlen')) for a in addrs if a.get('family') == 'inet']
+        ipv6 = ['%s/%s' % (a.get('local'), a.get('prefixlen')) for a in addrs if a.get('family') == 'inet6' and a.get('scope') == 'global']
+        speed = read_file('/sys/class/net/%s/speed' % name).strip()
+        net['interfaces'].append({'interface': name, 'estado': itf.get('operstate', ''), 'mac': itf.get('address', ''), 'ipv4': ipv4, 'ipv6': ipv6, 'velocidade': speed + ' Mb/s' if speed.isdigit() and int(speed) > 0 else ''})
+    if not data:
+        ips = run(['hostname', '-I']).split()
+        if ips:
+            net['interfaces'].append({'interface': '?', 'estado': '', 'mac': '', 'ipv4': [i for i in ips if ':' not in i], 'ipv6': [i for i in ips if ':' in i], 'velocidade': ''})
+    out = run(['ip', '-j', 'route', 'show', 'default'])
+    try:
+        routes = json.loads(out) if out else []
+        if routes:
+            net['gateway'] = '%s (%s)' % (routes[0].get('gateway', '?'), routes[0].get('dev', '?'))
+    except ValueError:
+        pass
+    dns = re.findall('^\\s*nameserver\\s+(\\S+)', read_file('/etc/resolv.conf'), re.M)
+    if not dns or all((d.startswith('127.') for d in dns)):
+        real = re.findall('(?:\\d{1,3}\\.){3}\\d{1,3}|[0-9a-fA-F:]{3,}:[0-9a-fA-F]+', run(['resolvectl', 'dns']))
+        if real:
+            dns = sorted(set(real))
+    net['dns'] = dns
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(('8.8.8.8', 80))
+        net['ip_principal'] = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    return net
+
+def get_docker():
+    res = {'engines': []}
+    for eng in ('docker', 'podman'):
+        if not shutil.which(eng):
+            continue
+        info = {'engine': eng, 'versao': run([eng, '--version']).strip()}
+        svc = service_state(['docker']) if eng == 'docker' else {}
+        if svc:
+            info['servico_ativo'] = svc['ativo']
+            info['inicia_no_boot'] = svc['inicia_no_boot']
+        rc, out, err = run_rc([eng, 'ps', '-a', '--format', '{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}'])
+        if rc != 0:
+            e = err.lower()
+            if 'permission denied' in e:
+                info['erro'] = 'sem permissão (rode com sudo ou adicione o usuário ao grupo docker)'
+            elif 'cannot connect' in e or 'failed to connect' in e or 'daemon running' in e or 'daemon is running' in e:
+                info['erro'] = 'daemon não está em execução'
+            else:
+                info['erro'] = err.strip().splitlines()[-1] if err.strip() else 'falha ao consultar'
+        else:
+            conts = []
+            for line in out.splitlines():
+                p = line.split('|')
+                if len(p) >= 3:
+                    conts.append({'nome': p[0], 'imagem': p[1], 'status': p[2], 'portas': p[3] if len(p) > 3 else ''})
+            info['containers_total'] = len(conts)
+            info['containers_rodando'] = sum((1 for c in conts if c['status'].startswith('Up')))
+            info['containers'] = conts
+            imgs = run([eng, 'images', '-q'])
+            info['imagens'] = len(set(imgs.split()))
+        res['engines'].append(info)
+    res['instalado'] = bool(res['engines'])
+    return res
+
+def _sshd_config_files():
+    files, seen = [], set()
+
+    def add(path):
+        for p in sorted(glob.glob(path)):
+            if p in seen:
+                continue
+            seen.add(p)
+            for line in read_file(p).splitlines():
+                s = line.strip()
+                if s.lower().startswith('include '):
+                    inc = s.split(None, 1)[1]
+                    if not inc.startswith('/'):
+                        inc = '/etc/ssh/' + inc
+                    for part in inc.split():
+                        add(part)
+                else:
+                    files.append(s)
+    add('/etc/ssh/sshd_config')
+    return files
+
+def get_ssh():
+    ssh = {}
+    sshd = shutil.which('sshd') or ('/usr/sbin/sshd' if os.path.exists('/usr/sbin/sshd') else '')
+    ssh['servidor_instalado'] = bool(sshd)
+    ssh['cliente'] = run_rc(['ssh', '-V'])[2].strip()
+    svc = service_state(['sshd', 'ssh'])
+    if svc:
+        ssh.update(svc)
+    cfg = {}
+    keys = ('port', 'listenaddress', 'permitrootlogin', 'passwordauthentication', 'pubkeyauthentication')
+    out = run([sshd, '-T']) if sshd and is_root() else ''
+    if out:
+        for line in out.splitlines():
+            p = line.split(None, 1)
+            if len(p) == 2 and p[0] in keys:
+                cfg.setdefault(p[0], []).append(p[1])
+    else:
+        for s in _sshd_config_files():
+            if not s or s.startswith('#'):
+                continue
+            if s.lower().startswith('match '):
+                break
+            p = s.split(None, 1)
+            if len(p) == 2 and p[0].lower() in keys:
+                k = p[0].lower()
+                if k in ('port', 'listenaddress'):
+                    cfg.setdefault(k, []).append(p[1])
+                elif k not in cfg:
+                    cfg[k] = [p[1]]
+    ports = cfg.get('port') or ['22']
+    ssh['portas'] = ports
+    ssh['permite_login_root'] = (cfg.get('permitrootlogin') or ['padrão (prohibit-password)'])[0]
+    ssh['autenticacao_senha'] = (cfg.get('passwordauthentication') or ['padrão (yes)'])[0]
+    ssh['autenticacao_chave'] = (cfg.get('pubkeyauthentication') or ['padrão (yes)'])[0]
+    listening = []
+    for line in run(['ss', '-Htln']).splitlines():
+        p = line.split()
+        if len(p) >= 4 and p[3].rsplit(':', 1)[-1] in ports:
+            listening.append(p[3])
+    ssh['escutando_em'] = listening
+    sess = [l for l in run(['who']).splitlines() if re.search('\\(\\d{1,3}(\\.\\d{1,3}){3}\\)|\\([0-9a-f:]+:[0-9a-f]+\\)', l)]
+    ssh['sessoes_remotas'] = len(sess)
+    return ssh
+
 def collect(args):
-    data = {'gerado_em': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'executado_como_root': is_root(), 'sistema': get_os(), 'uptime': get_uptime(), 'cpu': get_cpu(), 'memoria': get_memory(), 'discos': get_disks_cache(), 'filesystems': get_filesystems(), 'raid': get_raid(), 'desempenho': get_performance(args.interval)}
+    data = {'gerado_em': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'executado_como_root': is_root(), 'sistema': get_os(), 'uptime': get_uptime(), 'cpu': get_cpu(), 'memoria': get_memory(), 'discos': get_disks_cache(), 'filesystems': get_filesystems(), 'raid': get_raid(), 'rede': get_network(), 'ssh': get_ssh(), 'docker': get_docker(), 'desempenho': get_performance(args.interval)}
     data['resumo_discos'] = {'quantidade': len(data['discos']), 'capacidade_total': human(sum((d.get('tamanho_bytes', 0) for d in data['discos'])))}
     if args.bench:
         data['benchmark'] = {'cpu': bench_cpu(), 'disco': bench_disk(args.bench_path, args.bench_size)}
@@ -516,6 +674,50 @@ def fmt_text(d):
             L.append('    ' + ', '.join(('%s: %s' % (k, v) for k, v in e.items())))
     for o in r['observacoes']:
         L.append('  * ' + o)
+    n = d['rede']
+    title('REDE E ENDEREÇOS IP')
+    kv('IP principal', n.get('ip_principal'))
+    kv('Gateway padrão', n.get('gateway'))
+    kv('DNS', ', '.join(n.get('dns', [])))
+    for i in n.get('interfaces', []):
+        L.append('')
+        L.append('  %-14s estado: %-8s MAC: %s %s' % (i['interface'], i['estado'], i['mac'], ('velocidade: ' + i['velocidade']) if i['velocidade'] else ''))
+        for ip in i['ipv4']:
+            L.append('    IPv4: ' + ip)
+        for ip in i['ipv6']:
+            L.append('    IPv6: ' + ip)
+        if not i['ipv4'] and (not i['ipv6']):
+            L.append('    (sem IP configurado)')
+    sh = d['ssh']
+    title('SSH')
+    kv('Servidor SSH instalado', 'sim' if sh.get('servidor_instalado') else 'não')
+    kv('Cliente SSH', sh.get('cliente'))
+    if sh.get('servico'):
+        kv('Serviço', '%s (%s, boot: %s)' % (sh['servico'], sh.get('ativo'), sh.get('inicia_no_boot')))
+    if sh.get('servidor_instalado'):
+        kv('Porta(s)', ', '.join(sh.get('portas', [])))
+        kv('Escutando em', ', '.join(sh.get('escutando_em', [])) or 'não está escutando')
+        kv('Login como root', sh.get('permite_login_root'))
+        kv('Autenticação por senha', sh.get('autenticacao_senha'))
+        kv('Autenticação por chave', sh.get('autenticacao_chave'))
+        kv('Sessões remotas ativas', sh.get('sessoes_remotas'))
+    dk = d['docker']
+    title('DOCKER / CONTAINERS')
+    if not dk.get('instalado'):
+        L.append('  Docker/Podman não instalado.')
+    for e in dk.get('engines', []):
+        kv('Engine', e.get('engine'))
+        kv('Versão', e.get('versao'))
+        if 'servico_ativo' in e:
+            kv('Serviço', '%s (boot: %s)' % (e['servico_ativo'], e.get('inicia_no_boot')))
+        if e.get('erro'):
+            kv('Containers', e['erro'])
+        else:
+            kv('Containers', '%s rodando de %s' % (e.get('containers_rodando'), e.get('containers_total')))
+            kv('Imagens', e.get('imagens'))
+            for c in e.get('containers', []):
+                L.append('    - %-20s %-30s %s %s' % (c['nome'], c['imagem'], c['status'], c['portas']))
+        L.append('')
     p = d['desempenho']
     title('DESEMPENHO (amostra atual)')
     kv('Carga 1/5/15 min', p.get('carga_1_5_15min'))
